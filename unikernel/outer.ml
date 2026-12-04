@@ -61,29 +61,43 @@ let udp ~port fn hdr = function
         let str = String.sub str 8 (len0 - 8) in
         fn from hdr.IPv4.tos str
 
-let handler icmpd ~port fn ((hdr, payload) as pkt) =
+let handler_v4 icmpd ~port fn ((hdr, payload) as pkt) =
   match hdr.IPv4.protocol, payload with
   | 1, _ -> ICMPv4.transfer icmpd pkt (* NOTE(dinosaure): we can ping! *)
   | 17, IPv4.Slice slice -> udp_slice ~port ~src:(Ipaddr.V4 hdr.IPv4.src) ~tos:hdr.IPv4.tos fn slice
   | 17, IPv4.String str -> udp_str ~port ~src:(Ipaddr.V4 hdr.IPv4.src) ~tos:hdr.IPv4.tos fn str
   | _ -> ()
 
-let device ~name ?gateway ~port ~handler:fn cidr =
+let handler_v6 ~port fn ~protocol src _dst payload =
+  match protocol, payload with
+  | 17, IPv6.Slice slice -> udp_slice ~port ~src:(Ipaddr.V6 src) fn slice
+  | 17, IPv6.String str -> udp_str ~port ~src:(Ipaddr.V6 src) fn str
+  | _ -> ()
+
+let device ?ipv6 ~name ?gateway ?ipv6_gateway ~port ~handler:fn cidr =
   let fn net () =
     let mac = Macaddr.of_octets_exn (Mkernel.Net.mac net :> string) in
     let fn () =
       let* ethd, eth = Ethernet.create ~mtu:(Mkernel.Net.mtu net) mac net in
       let* arpd, arp = ARPv4.create ~ipaddr:(Ipaddr.V4.Prefix.address cidr) eth in
       let* ipv4 = IPv4.create eth arp ?gateway ~cidr () in
+      let ipv6 = Option.map (IPv6.create eth ?gateway:ipv6_gateway) ipv6 in
+      let ipv6, ipv6d = match ipv6 with
+        | Some (Ok (ipv6, ipv6d)) ->
+          IPv6.set_handler ipv6 (handler_v6 ~port fn);
+          Some ipv6, Some ipv6d
+        | Some (Error `MTU_too_small) ->
+          Log.warn (fun m -> m "IPv6 support impossible: MTU too small");
+          None, None
+        | None -> None, None in
       let icmpd = ICMPv4.handler ipv4 in
-      IPv4.set_handler ipv4 (handler icmpd ~port fn);
+      IPv4.set_handler ipv4 (handler_v4 icmpd ~port fn);
       let handler pkt = match pkt.Ethernet.protocol with
         | Ethernet.ARPv4 -> ARPv4.transfer arp pkt
         | Ethernet.IPv4 -> IPv4.input ipv4 pkt
         | Ethernet.IPv6 -> () in
       Ethernet.set_handler eth handler;
       let mtu = Ethernet.mtu eth in
-      let ipv6 = None and ipv6d = None in
       Ok { ethd; arpd; icmpd; ipv4; mtu; ipv6; ipv6d } in
     match fn () with
     | Ok outer -> outer
