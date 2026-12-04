@@ -9,7 +9,33 @@ type t =
   ; arpd : ARPv4.daemon
   ; icmpd : ICMPv4.daemon
   ; ipv4 : IPv4.t
+  ; ipv6 : IPv6.t option
+  ; ipv6d : IPv6.daemon option
   ; mtu : int }
+
+let udp_slice ~port ~src ?(tos= 0) fn slice =
+  let len = SBstr.length slice in
+  if len >= 8 then
+    let src_port = SBstr.get_uint16_be slice 0 in
+    let dst_port = SBstr.get_uint16_be slice 2 in
+    let len0 = SBstr.get_uint16_be slice 4 in
+    if dst_port = port && len0 >= 8 && len0 <= len
+    then
+      let from = { Zostera.Addr.ipaddr= src; port= src_port } in
+      let str = SBstr.sub_string slice ~off:8 ~len:(len0 - 8) in
+      fn from tos str
+
+let udp_str ~port ~src ?(tos= 0) fn str =
+  let len = String.length str in
+  if len >= 8 then
+    let src_port = String.get_uint16_be str 0 in
+    let dst_port = String.get_uint16_be str 2 in
+    let len0 = String.get_uint16_be str 4 in
+    if dst_port = port && len0 >= 8 && len0 <= len
+    then
+      let from = { Zostera.Addr.ipaddr= src; port= src_port } in
+      let str = String.sub str 8 (len0 - 8) in
+      fn from tos str
 
 let udp ~port fn hdr = function
   | IPv4.Slice slice ->
@@ -55,7 +81,9 @@ let device ~name ?gateway ~port ~handler:fn cidr =
         | Ethernet.IPv4 -> IPv4.input ipv4 pkt
         | Ethernet.IPv6 -> () in
       Ethernet.set_handler eth handler;
-      Ok { ethd; arpd; icmpd; ipv4; mtu= Ethernet.mtu eth } in
+      let mtu = Ethernet.mtu eth in
+      let ipv6 = None and ipv6d = None in
+      Ok { ethd; arpd; icmpd; ipv4; mtu; ipv6; ipv6d } in
     match fn () with
     | Ok outer -> outer
     | Error `MTU_too_small -> Fmt.failwith "%s: MTU too small" name in
