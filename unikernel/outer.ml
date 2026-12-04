@@ -64,8 +64,8 @@ let udp ~port fn hdr = function
 let handler icmpd ~port fn ((hdr, payload) as pkt) =
   match hdr.IPv4.protocol, payload with
   | 1, _ -> ICMPv4.transfer icmpd pkt (* NOTE(dinosaure): we can ping! *)
-  | 17, IPv4.Slice slice -> udp_slice ~port ~src:(Ipaddr.V4 hdr.IPv4.src) fn slice
-  | 17, IPv4.String str -> udp_str ~port ~src:(Ipaddr.V4 hdr.IPv4.src) fn str
+  | 17, IPv4.Slice slice -> udp_slice ~port ~src:(Ipaddr.V4 hdr.IPv4.src) ~tos:hdr.IPv4.tos fn slice
+  | 17, IPv4.String str -> udp_str ~port ~src:(Ipaddr.V4 hdr.IPv4.src) ~tos:hdr.IPv4.tos fn str
   | _ -> ()
 
 let device ~name ?gateway ~port ~handler:fn cidr =
