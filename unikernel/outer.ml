@@ -108,12 +108,25 @@ let device ?ipv6 ~name ?gateway ?ipv6_gateway ~port ~handler:fn cidr =
     Ethernet.kill t.ethd in
   Mkernel.(map fn [ net name ]) |> Mkernel.finally finally
 
-let pseudo_hdr ~src ~dst ~len =
+let pseudo_hdr_v4 ~src ~dst ~len =
   let src = Int32.to_int (Ipaddr.V4.to_int32 src) land 0xffffffff in
   let dst = Int32.to_int (Ipaddr.V4.to_int32 dst) land 0xffffffff in
   (src lsr 16) + (src land 0xffff) + (dst lsr 16) + (dst land 0xffff) + 17 + len
 
-let write_on_bstr ~src ~dst ~src_port ~dst_port pkt bstr =
+let pseudo_hdr_v6 ~src ~dst ~len =
+  let src = Ipaddr.V6.to_octets src in
+  let dst = Ipaddr.V6.to_octets dst in
+  String.get_uint16_ne src 6
+  + String.get_uint16_ne src 4
+  + String.get_uint16_ne src 2
+  + String.get_uint16_ne src 0
+  + String.get_uint16_ne dst 6
+  + String.get_uint16_ne dst 4
+  + String.get_uint16_ne dst 2
+  + String.get_uint16_ne dst 0
+  + 17 + len
+
+let write_on_bstr src dst ~src_port ~dst_port pkt bstr =
   let len = String.length pkt in
   Bstr.set_uint16_be bstr 0 src_port;
   Bstr.set_uint16_be bstr 2 dst_port;
@@ -121,13 +134,16 @@ let write_on_bstr ~src ~dst ~src_port ~dst_port pkt bstr =
   Bstr.set_uint16_be bstr 6 0;
   Bstr.blit_from_string pkt ~src_off:0 bstr ~dst_off:8 ~len;
   let chk = lnot (Utcp.Checksum.digest ~off:0 ~len:(len + 8) bstr) land 0xffff in
-  let chk = pseudo_hdr ~src ~dst ~len:(len + 8) + chk in
+  let chk = match src, dst with
+    | Ipaddr.V4 src, Ipaddr.V4 dst -> pseudo_hdr_v4 ~src ~dst ~len:(len + 8) + chk
+    | Ipaddr.V6 src, Ipaddr.V6 dst -> pseudo_hdr_v6 ~src ~dst ~len:(len + 8) + chk
+    | _ -> Fmt.invalid_arg "Impossible to mix IPv4/IPv6" in
   let chk = (chk land 0xffff) + (chk lsr 16) in
   let chk = (chk land 0xffff) + (chk lsr 16) in
   let chk = lnot chk land 0xffff in
   Bstr.set_uint16_be bstr 6 (if chk = 0 then 0xffff else chk)
 
-let to_string ~src ~dst ~src_port ~dst_port pkt =
+let to_string src dst ~src_port ~dst_port pkt =
   let len = String.length pkt in
   let buf = Bytes.create (len + 8) in
   Bytes.set_uint16_be buf 0 src_port;
@@ -136,7 +152,10 @@ let to_string ~src ~dst ~src_port ~dst_port pkt =
   Bytes.set_uint16_be buf 6 0;
   Bytes.blit_string pkt 0 buf 8 len;
   let chk = lnot (Utcp.Checksum.digest_string ~off:0 ~len:(len + 8) (Bytes.unsafe_to_string buf)) land 0xffff in
-  let chk = pseudo_hdr ~src ~dst ~len:(len + 8) + chk in
+  let chk = match src, dst with
+    | Ipaddr.V4 src, Ipaddr.V4 dst -> pseudo_hdr_v4 ~src ~dst ~len:(len + 8) + chk
+    | Ipaddr.V6 src, Ipaddr.V6 dst -> pseudo_hdr_v6 ~src ~dst ~len:(len + 8) + chk
+    | _ -> Fmt.invalid_arg "Impossible to mix IPv4/IPv6" in
   let chk = (chk land 0xffff) + (chk lsr 16) in
   let chk = (chk land 0xffff) + (chk lsr 16) in
   let chk = lnot chk land 0xffff in
@@ -144,19 +163,29 @@ let to_string ~src ~dst ~src_port ~dst_port pkt =
   Bytes.unsafe_to_string buf
 
 let send outer ~src_port (dst : Zostera.Addr.t) ~ds pkt =
-  match dst.ipaddr with
-  | Ipaddr.V6 _ ->
-    Log.warn (fun m -> m "IPv6 endpoints are not supported (%a)" Ipaddr.pp dst.ipaddr)
-  | Ipaddr.V4 ipv4 ->
-    let src = IPv4.src outer.ipv4 ~dst:ipv4 in
+  match dst.Zostera.Addr.ipaddr, outer.ipv6 with
+  | Ipaddr.V6 addr, None ->
+    Log.warn (fun m -> m "IPv6 endpoints are not supported (%a)" Ipaddr.V6.pp addr)
+  | Ipaddr.V6 addr, Some ipv6 ->
+    let src = IPv6.src ipv6 ~dst:addr in
     let len = 8 + String.length pkt in
-    let fn = write_on_bstr ~src ~dst:ipv4 ~src_port ~dst_port:dst.port pkt in
+    let fn = write_on_bstr (Ipaddr.V6 src) dst.ipaddr ~src_port ~dst_port:dst.port pkt in
+    begin match IPv6.write_directly ipv6 ~src addr ~protocol:17 ~len fn with
+    | Ok () -> ()
+    | Error (`Destination_unreachable _) ->
+      Log.warn (fun m -> m "Destination %a unreachable" Ipaddr.V6.pp addr)
+    | Error `Packet_too_big ->
+      Log.warn (fun m -> m "Packet too big") end
+  | Ipaddr.V4 addr, _ ->
+    let src = IPv4.src outer.ipv4 ~dst:addr in
+    let len = 8 + String.length pkt in
+    let fn = write_on_bstr (Ipaddr.V4 src) dst.ipaddr ~src_port ~dst_port:dst.port pkt in
     let w =
       if 20 + len <= outer.mtu then IPv4.Writer.into outer.ipv4 ~len fn
       else
-        let str = to_string ~src ~dst:ipv4 ~src_port ~dst_port:dst.port pkt in
+        let str = to_string (Ipaddr.V4 src) dst.ipaddr ~src_port ~dst_port:dst.port pkt in
         IPv4.Writer.of_string outer.ipv4 str in
-    match IPv4.write outer.ipv4 ~tos:ds ~src ipv4 ~protocol:17 w with
+    begin match IPv4.write outer.ipv4 ~tos:ds ~src addr ~protocol:17 w with
     | Ok () -> ()
     | Error `Route_not_found ->
-      Log.warn (fun m -> m "No route to %a" Ipaddr.V4.pp ipv4)
+      Log.warn (fun m -> m "No route to %a" Ipaddr.V4.pp addr) end
