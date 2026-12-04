@@ -190,10 +190,10 @@ let rng =
   let finally = Mirage_crypto_rng_mkernel.kill in
   Mkernel.map fn Mkernel.[] |> Mkernel.finally finally
 
-let run _quiet cfg (cidr4, gateway4) (private_cidr, gateway, ipv6) _metrics =
+let run _quiet cfg (cidr4, gateway4, ipv6, ipv6_gateway) (private_cidr, gateway) _metrics =
   let on_udp from ds pkt = Events.push events (`Out (from, ds, pkt)) in
   let on_ipv4 pkt = Events.push events (`In pkt) in
-  let outer = Outer.device ~name:"service" ?ipv6 ?gateway:gateway4 ~port:cfg.Wgd_cli.port
+  let outer = Outer.device ~name:"service" ?ipv6 ?ipv6_gateway ?gateway:gateway4 ~port:cfg.Wgd_cli.port
     ~handler:on_udp cidr4 in
   let inner = Inner.device ~name:"private" ~handler:on_ipv4 private_cidr in
   Mkernel.(run [ rng; outer; inner; _metrics ])
@@ -244,12 +244,6 @@ let private_ipv4_gateway =
   & opt (some ipv4) None
   & info [ "private-ipv4-gateway" ] ~doc ~docs:docs_private ~docv:"IPV4"
 
-let setup_service =
-  let open Term in
-  const (fun cidr4 gateway4 -> (cidr4, gateway4))
-  $ Mnet_cli.ipv4
-  $ Mnet_cli.ipv4_gateway
-
 let ipv6 =
   let parser str = match String.lowercase_ascii str with
     | "eui64" -> Ok Mnet.IPv6.EUI64
@@ -267,12 +261,19 @@ let ipv6 =
   let open Arg in
   value & opt (some ipv6) None & info [ "ipv6" ] ~doc ~docv:"IPv6"
 
+let setup_service =
+  let open Term in
+  const (fun cidr4 gateway4 ipv6 ipv6_gateway -> (cidr4, gateway4, ipv6, ipv6_gateway))
+  $ Mnet_cli.ipv4
+  $ Mnet_cli.ipv4_gateway
+  $ ipv6
+  $ Mnet_cli.ipv6_gateway
+
 let setup_private =
   let open Term in
-  const (fun cidr4 gateway4 ipv6 -> (cidr4, gateway4, ipv6))
+  const (fun cidr4 gateway4 -> (cidr4, gateway4))
   $ private_ipv4
   $ private_ipv4_gateway
-  $ ipv6
 
 let docs_metrics = "METRICS"
 
