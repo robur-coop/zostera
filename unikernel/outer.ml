@@ -92,10 +92,11 @@ let device ?ipv6 ~name ?gateway ?ipv6_gateway ~port ~handler:fn cidr =
         | None -> None, None in
       let icmpd = ICMPv4.handler ipv4 in
       IPv4.set_handler ipv4 (handler_v4 icmpd ~port fn);
-      let handler pkt = match pkt.Ethernet.protocol with
-        | Ethernet.ARPv4 -> ARPv4.transfer arp pkt
-        | Ethernet.IPv4 -> IPv4.input ipv4 pkt
-        | Ethernet.IPv6 -> () in
+      let handler pkt = match pkt.Ethernet.protocol, ipv6 with
+        | Ethernet.ARPv4, _ -> ARPv4.transfer arp pkt
+        | Ethernet.IPv4, _ -> IPv4.input ipv4 pkt
+        | Ethernet.IPv6, Some ipv6 -> IPv6.input ipv6 pkt
+        | Ethernet.IPv6, _ -> () in
       Ethernet.set_handler eth handler;
       let mtu = Ethernet.mtu eth in
       Ok { ethd; arpd; icmpd; ipv4; mtu; ipv6; ipv6d } in
