@@ -80,10 +80,10 @@ let device ?ipv6 ~name ?gateway ?ipv6_gateway ~port ~handler:fn cidr =
     | Ok outer -> outer
     | Error `MTU_too_small -> Fmt.failwith "%s: MTU too small" name in
   let finally t =
+    Option.iter IPv6.kill t.ipv6d;
     ICMPv4.kill t.icmpd;
     ARPv4.kill t.arpd;
-    Ethernet.kill t.ethd;
-    Option.iter IPv6.kill t.ipv6d in
+    Ethernet.kill t.ethd in
   Mkernel.(map fn [ net name ]) |> Mkernel.finally finally
 
 let pseudo_hdr_v4 ~src ~dst ~len =
