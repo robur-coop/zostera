@@ -117,15 +117,12 @@ let pseudo_hdr_v4 ~src ~dst ~len =
 let pseudo_hdr_v6 ~src ~dst ~len =
   let src = Ipaddr.V6.to_octets src in
   let dst = Ipaddr.V6.to_octets dst in
-  String.get_uint16_ne src 6
-  + String.get_uint16_ne src 4
-  + String.get_uint16_ne src 2
-  + String.get_uint16_ne src 0
-  + String.get_uint16_ne dst 6
-  + String.get_uint16_ne dst 4
-  + String.get_uint16_ne dst 2
-  + String.get_uint16_ne dst 0
-  + 17 + len
+  let sum = ref 0 in
+  for i = 0 to 7 do
+    sum := !sum + String.get_uint16_be src (i*2);
+    sum := !sum + String.get_uint16_be dst (i*2)
+  done;
+  !sum + 17 + len
 
 let write_on_bstr src dst ~src_port ~dst_port pkt bstr =
   let len = String.length pkt in
