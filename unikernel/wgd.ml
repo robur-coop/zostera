@@ -190,10 +190,10 @@ let rng =
   let finally = Mirage_crypto_rng_mkernel.kill in
   Mkernel.map fn Mkernel.[] |> Mkernel.finally finally
 
-let run _quiet cfg (cidr4, gateway4) (private_cidr, gateway) _metrics =
+let run _quiet cfg (cidr4, gateway4) (private_cidr, gateway, ipv6) _metrics =
   let on_udp from ds pkt = Events.push events (`Out (from, ds, pkt)) in
   let on_ipv4 pkt = Events.push events (`In pkt) in
-  let outer = Outer.device ~name:"service" ?gateway:gateway4 ~port:cfg.Wgd_cli.port
+  let outer = Outer.device ~name:"service" ?ipv6 ?gateway:gateway4 ~port:cfg.Wgd_cli.port
     ~handler:on_udp cidr4 in
   let inner = Inner.device ~name:"private" ~handler:on_ipv4 private_cidr in
   Mkernel.(run [ rng; outer; inner; _metrics ])
@@ -250,11 +250,29 @@ let setup_service =
   $ Mnet_cli.ipv4
   $ Mnet_cli.ipv4_gateway
 
+let ipv6 =
+  let parser str = match String.lowercase_ascii str with
+    | "eui64" -> Ok Mnet.IPv6.EUI64
+    | "random" -> Ok Mnet.IPv6.Random
+    | str ->
+      let ( let* ) = Result.bind in
+      let* ipv6 = Ipaddr.V6.Prefix.of_string str in
+      Ok (Mnet.IPv6.Static ipv6) in
+  let pp ppf = function
+    | Mnet.IPv6.EUI64 -> Fmt.string ppf "eui64"
+    | Mnet.IPv6.Random -> Fmt.string ppf "random"
+    | Mnet.IPv6.Static ipv6 -> Ipaddr.V6.Prefix.pp ppf ipv6 in
+  let ipv6 = Arg.conv (parser, pp) in
+  let doc = "The IPv6 address of the unikernel" in
+  let open Arg in
+  value & opt (some ipv6) None & info [ "ipv6" ] ~doc ~docv:"IPv6"
+
 let setup_private =
   let open Term in
-  const (fun cidr4 gateway4 -> (cidr4, gateway4))
+  const (fun cidr4 gateway4 ipv6 -> (cidr4, gateway4, ipv6))
   $ private_ipv4
   $ private_ipv4_gateway
+  $ ipv6
 
 let docs_metrics = "METRICS"
 
