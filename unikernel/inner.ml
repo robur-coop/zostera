@@ -10,14 +10,20 @@ type t =
   ; arpd : ARPv4.daemon
   ; eth : Ethernet.t
   ; arp : ARPv4.t
+  ; ipv6 : (Mnet.IPv6.t * Mnet.IPv6.daemon) option
   ; cidr : Ipaddr.V4.Prefix.t }
 
-let device ~name ~handler:fn cidr =
+let device ~name ~handler:fn ?cidrv6 cidr =
   let fn net () =
     let mac = Macaddr.of_octets_exn (Mkernel.Net.mac net :> string) in
     let connect () =
       let* ethd, eth = Ethernet.create ~mtu:(Mkernel.Net.mtu net) mac net in
       let* arpd, arp = ARPv4.create ~ipaddr:(Ipaddr.V4.Prefix.address cidr) eth in
+      let* ipv6 = match cidrv6 with
+        | Some ipv6 ->
+          let* ipv6, ipv6d = Mnet.IPv6.create eth (Mnet.IPv6.Static ipv6) in
+          Ok (Some (ipv6, ipv6d))
+        | None -> Ok None in
       let handler pkt = match pkt.Ethernet.protocol with
         | Ethernet.ARPv4 -> ARPv4.transfer arp pkt
         | Ethernet.IPv4 ->
@@ -30,18 +36,37 @@ let device ~name ~handler:fn cidr =
               SBstr.blit_to_bytes payload ~src_off:0 buf ~dst_off:0 ~len;
               fn (SBytes.make buf ~off:0 ~len)
             end
-        | Ethernet.IPv6 -> () in
+        | Ethernet.IPv6 when Option.is_some cidrv6 ->
+          let cidrv6 = Option.get cidrv6 in
+          let ipv6, _ = Option.get t.ipv6 in
+          let payload = pkt.Ethernet.payload in
+          let plen = SBstr.length payload in
+          if plen >= 40 then
+            let len = 40 + SBstr.get_uint16_be payload 4 in
+            let dst = SBstr.sub_string payload ~off:24 ~len:16 in
+            let dst = Ipaddr.V6.of_octets_exn dst in
+            if len <= plen then
+              if Ipaddr.V6.is_multicast dst
+              || Ipaddr.V6.Prefix.(mem dst link)
+              || Ipaddr.V6.compare dst (Ipaddr.V6.Prefix.address cidrv6) = 0
+              then Mnet.IPv6.input ipv6 pkt
+              else begin
+                let buf = Bytes.make ((len + 15) land (lnot 15)) '\000' in
+                SBstr.blit_to_bytes payload ~src_off:0 buf ~dst_off:0 ~len;
+                fn (SBytes.make buf ~off:0 ~len)
+              end in
       Ethernet.set_handler eth handler;
       Ok { ethd; arpd; eth; arp; cidr } in
     match connect () with
     | Ok inner -> inner
     | Error `MTU_too_small -> Fmt.failwith "%s: MTU too small" name in
   let finally t =
+    Option.iter (fun (_, daemon) -> Mnet.IPv6.kill daemon) t.ipv6;
     ARPv4.kill t.arpd;
     Ethernet.kill t.ethd in
   Mkernel.(map fn [ net name ]) |> Mkernel.finally finally
 
-let send inner dst slice =
+let sendv4 inner dst slice =
   let mtu = Ethernet.mtu inner.eth in
   let df = SBytes.get_uint16_be slice 6 land 0x4000 <> 0 in
   if SBytes.length slice > mtu && df
@@ -58,6 +83,17 @@ let send inner dst slice =
       List.iter send (Nat.fragment slice ~mtu)
     | Error err ->
       Log.warn (fun m -> m "Impossible to reach %a: %a" Ipaddr.V4.pp dst ARPv4.pp_error err)
+
+let sendv6 inner dst { Slice.buf; off; len } =
+  match inner.ipv6 with
+  | None ->
+    Log.debug (fun m -> m "IPv6 is disabled on the private network")
+  | Some _ when len > Ethernet.mtu inner.eth ->
+    Log.warn (fun m -> m "IPv6 packet too big for %a (%d byte(s))" Ipaddr.V6.pp dst len)
+  | Some (ipv6, _) ->
+    let pkt = Bytes.sub_string buf off len in
+    let fn bstr = Bstr.blit_from_string pkt ~src_off:0 bstr ~dst_off:0 ~len in
+    Mnet.IPv6.forward ipv6 ~next_hop:dst ~len fn
 
 let deliver inner nat ~allowed ~now buf len =
   match Nat.decode (Bytes.unsafe_to_string buf) with
