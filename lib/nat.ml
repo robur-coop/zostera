@@ -47,6 +47,7 @@ let timeout_of_proto proto =
   else _ICMP_TIMEOUT
 
 let err_invalid_ipv4_packet = Error `Invalid_IPv4_packet
+let err_invalid_ippacket = Error `Invalid_IP_packet
 let err_ttl_exceeded = Error `TTL_exceeded
 let err_all_ports_used = `All_ports_used
 let error_msgf fmt = Fmt.kstr (fun msg -> Error (`Msg msg)) fmt
@@ -56,47 +57,40 @@ let guard ~err fn = if fn () then Ok () else Error err
 
 type error =
   [ `Invalid_IPv4_packet
+  | `Invalid_IP_packet
   | `TTL_exceeded
   | `All_ports_used
   | `Msg of string ]
 
 let pp_error ppf = function
   | `Invalid_IPv4_packet -> Fmt.string ppf "Invalid IPv4 packet"
+  | `Invalid_IP_packet -> Fmt.string ppf "Invalid IP packet"
   | `TTL_exceeded -> Fmt.string ppf "TTL exceeded"
   | `All_ports_used -> Fmt.string ppf "All ports used"
   | `Msg msg -> Fmt.string ppf msg
 
-type ipv4_hdr =
-  { ihl : int
+type hdr =
+  { src : Ipaddr.t
+  ; dst : Ipaddr.t
   ; len : int
-  ; uid : int
-  ; df : bool
-  ; mf : bool
-  ; foff : int (* in bytes *)
-  ; proto : int
-  ; src : Ipaddr.V4.t
-  ; dst : Ipaddr.V4.t }
+  ; df : bool }
 
-(* NOTE(dinosaure): please god, save me from this world! *)
 let decode ?(off= 0) str =
-  let len = String.length str - off in
-  if len < 20 || String.get_uint8 str off lsr 4 <> 4
-  then err_invalid_ipv4_packet
-  else
-    let ihl = (String.get_uint8 str off land 0x0f) * 4 in
+  if String.length str - off >= 20 && String.get_uint8 str off lsr 4 <> 4
+  then
     let len = String.get_uint16_be str (off + 2) in
-    if ihl < 20 || len < ihl || len > String.length str - off
-    then err_invalid_ipv4_packet
-    else
-      let uid = String.get_uint16_be str (off + 4) in
-      let flags = String.get_uint16_be str (off + 6) in
-      let df = flags land 0x4000 <> 0 in
-      let mf = flags land 0x2000 <> 0 in
-      let foff = (flags land 0x1fff) * 8 in
-      let proto = String.get_uint8 str (off + 9) in
-      let src = Ipaddr.V4.of_int32 (String.get_int32_be str (off + 12)) in
-      let dst = Ipaddr.V4.of_int32 (String.get_int32_be str (off + 16)) in
-      Ok { ihl; len; uid; df; mf; foff; proto; src; dst; }
+    let flags = String.get_uint16_be str (off + 6) in
+    let df = flags land 0x4000 <> 0 in
+    let src = Ipaddr.V4.of_int32 (String.get_int32_be str (off + 12)) in
+    let dst = Ipaddr.V4.of_int32 (String.get_int32_be str (off + 16)) in
+    Ok { src= Ipaddr.V4 src; dst= Ipaddr.V4 dst; len; df }
+  else if String.length str - off >= 40
+  then
+    let len = 40 + String.get_uint16_be str (off + 4) in
+    let src = Ipaddr.V6.of_octets_exn ~off:(off + 8) str in
+    let dst = Ipaddr.V6.of_octets_exn ~off:(off + 24) str in
+    Ok { src= Ipaddr.V6 src; dst= Ipaddr.V6 dst; len; df= true }
+  else err_invalid_ippacket
 
 let getipv4 slice off =
   Ipaddr.V4.of_int32 (SBytes.get_int32_be slice off)
