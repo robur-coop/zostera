@@ -104,12 +104,11 @@ let to_private state pkt =
   let { Slice.buf; off; _ } = pkt in
   match Nat.decode ~off (Bytes.unsafe_to_string buf) with
   | Error _ -> ()
-  | Ok ({ Nat.dst= Ipaddr.V4 dst; _ } as hdr) ->
+  | Ok ({ Nat.dst; _ } as hdr) ->
     begin match next_hop state hdr.Nat.dst with
     | Some (Ipaddr.V4 hop) -> Inner.sendv4 state.inner hop pkt
     | Some (Ipaddr.V6 hop) -> Inner.sendv6 state.inner hop pkt
-    | None -> Logs.debug (fun m -> m "No route to %a" Ipaddr.V4.pp dst) end
-  | Ok _ -> assert false (* TODO *)
+    | None -> Logs.debug (fun m -> m "No route to %a" Ipaddr.pp dst) end
 
 let string_of_slice { Slice.buf; off; len } =
   let padded = (len + 15) land (lnot 15) in
