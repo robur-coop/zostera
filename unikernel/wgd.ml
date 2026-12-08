@@ -65,7 +65,7 @@ let too_big6 buf ~len ~src ~mtu =
   let quoted = Int.min len (1280 - 48) in
   let plen = 8 + quoted in
   let pkt = Bytes.make (40 + plen) '\000' in
-  Bytes.blit_string (Ipaddr.V6.to_octets src) 0 pkt 0 16;
+  Bytes.blit_string (Ipaddr.V6.to_octets src) 0 pkt 8 16;
   Bytes.blit buf 8 pkt 24 16;
   (* pseudo-header *)
   Bytes.set_int32_be pkt 0 (Int32.of_int plen);
@@ -74,7 +74,7 @@ let too_big6 buf ~len ~src ~mtu =
   Bytes.set_int32_be pkt 44 (Int32.of_int mtu);
   Bytes.blit buf 0 pkt 48 quoted;
   (* checksum *)
-  Bytes.set_uint16_be pkt 32 (checksum pkt ~off:0 ~len:(40 + plen));
+  Bytes.set_uint16_be pkt 42 (checksum pkt ~off:0 ~len:(40 + plen));
   (* real IPv6 header *)
   Bytes.set_int32_be pkt 0 0x60000000l;
   Bytes.set_uint16_be pkt 4 plen;

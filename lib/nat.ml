@@ -87,7 +87,11 @@ type ipv4_hdr =
   ; proto : int }
 
 let decode ?(off= 0) str =
-  if String.length str - off >= 20 && String.get_uint8 str off lsr 4 = 4
+  if String.length str - off >= 20
+  && String.get_uint8 str off lsr 4 = 4
+  && String.get_uint8 str off land 0x0f * 4 >= 20
+  && String.get_uint16_be str (off + 2) >= String.get_uint8 str off land 0x0f * 4
+  && String.get_uint16_be str (off + 2) <= String.length str - off
   then
     let len = String.get_uint16_be str (off + 2) in
     let flags = String.get_uint16_be str (off + 6) in
@@ -96,6 +100,8 @@ let decode ?(off= 0) str =
     let dst = Ipaddr.V4.of_int32 (String.get_int32_be str (off + 16)) in
     Ok { src= Ipaddr.V4 src; dst= Ipaddr.V4 dst; len; df }
   else if String.length str - off >= 40
+  && String.get_uint8 str off lsr 4 = 6
+  && 40 + String.get_uint16_be str (off + 4) <= String.length str - off
   then
     let len = 40 + String.get_uint16_be str (off + 4) in
     let src = Ipaddr.V6.of_octets_exn ~off:(off + 8) str in

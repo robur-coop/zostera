@@ -83,6 +83,10 @@ let private_key_of = function
 let setup secret peers port mtu =
   let ( let* ) = Result.bind in
   let* secret = private_key_of secret in
+  let is_v6 = function Ipaddr.V6 _ -> true | Ipaddr.V4 _ -> false in
+  let* () = if mtu < 1280 && List.exists (fun peer -> List.exists is_v6 peer.allowed) peers
+    then error_msgf "The MTU of the tunnel must be at least 1280 for IPv6"
+    else Ok () in
   let* identity = Zostera.of_octets secret
     |> Result.map_error (fun err -> msgf "%a" Zostera.pp_error err) in
   let* () =
