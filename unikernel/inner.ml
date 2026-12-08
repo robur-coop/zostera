@@ -11,6 +11,7 @@ type t =
   ; eth : Ethernet.t
   ; arp : ARPv4.t
   ; ipv6 : (Mnet.IPv6.t * Mnet.IPv6.daemon) option
+  ; cidrv6 : Ipaddr.V6.Prefix.t option
   ; cidr : Ipaddr.V4.Prefix.t }
 
 let device ~name ~handler:fn ?cidrv6 cidr =
@@ -38,7 +39,7 @@ let device ~name ~handler:fn ?cidrv6 cidr =
             end
         | Ethernet.IPv6 when Option.is_some cidrv6 ->
           let cidrv6 = Option.get cidrv6 in
-          let ipv6, _ = Option.get t.ipv6 in
+          let ipv6, _ = Option.get ipv6 in
           let payload = pkt.Ethernet.payload in
           let plen = SBstr.length payload in
           if plen >= 40 then
@@ -54,9 +55,10 @@ let device ~name ~handler:fn ?cidrv6 cidr =
                 let buf = Bytes.make ((len + 15) land (lnot 15)) '\000' in
                 SBstr.blit_to_bytes payload ~src_off:0 buf ~dst_off:0 ~len;
                 fn (SBytes.make buf ~off:0 ~len)
-              end in
+              end
+         | Ethernet.IPv6 -> () in
       Ethernet.set_handler eth handler;
-      Ok { ethd; arpd; eth; arp; cidr } in
+      Ok { ethd; arpd; eth; arp; ipv6; cidr; cidrv6 } in
     match connect () with
     | Ok inner -> inner
     | Error `MTU_too_small -> Fmt.failwith "%s: MTU too small" name in
@@ -96,17 +98,18 @@ let sendv6 inner dst { Slice.buf; off; len } =
     Mnet.IPv6.forward ipv6 ~next_hop:dst ~len fn
 
 let deliver inner nat ~allowed ~now buf len =
-  match Nat.decode (Bytes.unsafe_to_string buf) with
+  match Nat.decode4 (Bytes.unsafe_to_string buf) with
   | Error _ -> Log.debug (fun m -> m "Invalid packet from the tunnel")
   | Ok hdr when hdr.Nat.len > len -> Log.warn (fun m -> m "Dishonest packet size from the tunnel")
-  | Ok hdr when not (allowed hdr.Nat.src) -> Log.warn (fun m -> m "Packet from %a is not allowed by the peer" Ipaddr.V4.pp hdr.Nat.src)
+  | Ok hdr when not (allowed (Ipaddr.V4 hdr.Nat.src4)) ->
+    Log.warn (fun m -> m "Packet from %a is not allowed by the peer" Ipaddr.V4.pp hdr.Nat.src4)
   | Ok hdr ->
     let send (dst, slice) =
       if Ipaddr.V4.Prefix.mem dst inner.cidr
-      then send inner dst slice
+      then sendv4 inner dst slice
       else Log.warn (fun m -> m "%a is not on the private network" Ipaddr.V4.pp dst) in
     let pkt = SBytes.make buf ~off:0 ~len:hdr.Nat.len in
-    match Nat.inbound nat ~hdr ~now pkt with
+    begin match Nat.inbound nat ~hdr ~now pkt with
     | Ok pkts -> List.iter send pkts
     | Error err ->
-      Log.debug (fun m -> m "Drop a packet from %a: %a" Ipaddr.V4.pp hdr.Nat.src Nat.pp_error err)
+      Log.debug (fun m -> m "Drop a packet from %a: %a" Ipaddr.V4.pp hdr.Nat.src4 Nat.pp_error err) end

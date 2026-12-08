@@ -75,8 +75,19 @@ type hdr =
   ; len : int
   ; df : bool }
 
+type ipv4_hdr =              
+  { ihl : int                
+  ; src4 : Ipaddr.V4.t
+  ; dst4 : Ipaddr.V4.t
+  ; len : int
+  ; uid : int
+  ; df : bool
+  ; mf : bool
+  ; foff : int (* in bytes *)
+  ; proto : int }
+
 let decode ?(off= 0) str =
-  if String.length str - off >= 20 && String.get_uint8 str off lsr 4 <> 4
+  if String.length str - off >= 20 && String.get_uint8 str off lsr 4 = 4
   then
     let len = String.get_uint16_be str (off + 2) in
     let flags = String.get_uint16_be str (off + 6) in
@@ -91,6 +102,26 @@ let decode ?(off= 0) str =
     let dst = Ipaddr.V6.of_octets_exn ~off:(off + 24) str in
     Ok { src= Ipaddr.V6 src; dst= Ipaddr.V6 dst; len; df= true }
   else err_invalid_ippacket
+
+let decode4 ?(off= 0) str =
+  let len = String.length str - off in                                    
+  if len < 20 || String.get_uint8 str off lsr 4 <> 4                      
+  then err_invalid_ipv4_packet                                            
+  else                                                                    
+    let ihl = (String.get_uint8 str off land 0x0f) * 4 in                 
+    let len = String.get_uint16_be str (off + 2) in
+    if ihl < 20 || len < ihl || len > String.length str - off             
+    then err_invalid_ipv4_packet                                          
+    else                                                                  
+      let uid = String.get_uint16_be str (off + 4) in                     
+      let flags = String.get_uint16_be str (off + 6) in                   
+      let df = flags land 0x4000 <> 0 in                                  
+      let mf = flags land 0x2000 <> 0 in                                  
+      let foff = (flags land 0x1fff) * 8 in                               
+      let proto = String.get_uint8 str (off + 9) in                       
+      let src4 = Ipaddr.V4.of_int32 (String.get_int32_be str (off + 12)) in
+      let dst4 = Ipaddr.V4.of_int32 (String.get_int32_be str (off + 16)) in
+      Ok { ihl; len; uid; df; mf; foff; proto; src4; dst4; }                
 
 let getipv4 slice off =
   Ipaddr.V4.of_int32 (SBytes.get_int32_be slice off)
@@ -259,7 +290,7 @@ let outbound t ~now ?mss ?hdr slice =
       else Ok (hdr, slice)
     | None ->
       let { Slice.buf; off; _ } = slice in
-      let* hdr = decode ~off (Bytes.unsafe_to_string buf) in
+      let* hdr = decode4 ~off (Bytes.unsafe_to_string buf) in
       let* len = if SBytes.length slice < hdr.len
         then error_msgf "Truncated IPv4 packet"
         else Ok hdr.len in
@@ -278,15 +309,15 @@ let outbound t ~now ?mss ?hdr slice =
       || hdr.proto = _UDP && len >= 8
       then
         let kproto = hdr.proto
-        and inside = hdr.src and iport = SBytes.get_uint16_be slice off
-        and remote = hdr.dst and rport = SBytes.get_uint16_be slice (off + 2) in
+        and inside = hdr.src4 and iport = SBytes.get_uint16_be slice off
+        and remote = hdr.dst4 and rport = SBytes.get_uint16_be slice (off + 2) in
         Ok { kproto; inside; iport; remote; rport }
       else if hdr.proto = _ICMP && len >= 8 && SBytes.get_uint8 slice off = 8
       then
         (* echo request, we use its identifier as a port *)
         let kproto = hdr.proto
-        and inside = hdr.src and iport = SBytes.get_uint16_be slice (off + 4)
-        and remote = hdr.dst and rport = 0 in
+        and inside = hdr.src4 and iport = SBytes.get_uint16_be slice (off + 4)
+        and remote = hdr.dst4 and rport = 0 in
         Ok { kproto; inside; iport; remote; rport }
       else error_msgf "Unsupported protocol %d" hdr.proto in
     let* entry = match Hashtbl.find_opt t.outs key with
@@ -401,7 +432,7 @@ let translate t ~now hdr slice =
     | 0 ->
       let rproto = _ICMP
       and eport = SBytes.get_uint16_be slice (off + 4)
-      and from = hdr.src
+      and from = hdr.src4
       and fport = 0 in
       let rkey = { rproto; eport; from; fport } in
       begin match Hashtbl.find_opt t.ins rkey with
@@ -421,7 +452,7 @@ let translate t ~now hdr slice =
   then
     let rproto = hdr.proto
     and eport = SBytes.get_uint16_be slice (off + 2) (* TCP/UPD port *)
-    and from = hdr.src
+    and from = hdr.src4
     and fport = SBytes.get_uint16_be slice off in
     let rkey = { rproto; eport; from; fport } in
     begin match Hashtbl.find_opt t.ins rkey with
@@ -444,7 +475,7 @@ let rewrite_dst inside slice =
 
 let frag t ~now hdr slice =
   let fproto = hdr.proto
-  and fsrc = hdr.src
+  and fsrc = hdr.src4
   and fuid = hdr.uid in
   let fkey = { fproto; fsrc; fuid } in
   match translate t ~now hdr slice with
@@ -469,7 +500,7 @@ let _MAX_FRAGS = 1024
 
 let next t ~now hdr slice =
   let fproto = hdr.proto
-  and fsrc = hdr.src
+  and fsrc = hdr.src4
   and fuid = hdr.uid in
   let fkey = { fproto; fsrc; fuid } in
   match Hashtbl.find_opt t.frags fkey with
@@ -502,12 +533,12 @@ let inbound t ~now ?hdr slice =
     | Some hdr -> Ok hdr
     | None ->
       let { Slice.buf; off; _ } = slice in
-      decode ~off (Bytes.unsafe_to_string buf) in
+      decode4 ~off (Bytes.unsafe_to_string buf) in
   let* () = guard ~err:(msgf "Truncated IPv4 packet") @@ fun () ->
     SBytes.length slice >= hdr.len in
   let slice = SBytes.sub slice ~off:0 ~len:hdr.len in
-  if not (Ipaddr.V4.compare hdr.dst t.public = 0)
-  then error_msgf "Packet for %a" Ipaddr.V4.pp hdr.dst
+  if not (Ipaddr.V4.compare hdr.dst4 t.public = 0)
+  then error_msgf "Packet for %a" Ipaddr.V4.pp hdr.dst4
   else
     if hdr.foff > 0 then next t ~now hdr slice
     (* NOTE(dinosaure): [decr] has a side effect on [buf]. Don't move it! *)

@@ -69,36 +69,47 @@ type state =
   ; outer : Outer.t
   ; inner : Inner.t
   ; gateway : Ipaddr.V4.t option
+  ; gateway6 : Ipaddr.V6.t option
   ; peers : (string, Wgd_cli.peer) Hashtbl.t
   ; rx : bytes }
 
 let key public = Zostera.octets_of_public public
 
-let allowed peer ipaddr = List.exists (Ipaddr.V4.Prefix.mem ipaddr) peer.Wgd_cli.allowed
+let allowed peer ipaddr = List.exists (Ipaddr.Prefix.mem ipaddr) peer.Wgd_cli.allowed
 
 let route state dst =
   let fn acc peer =
     let fn acc prefix =
-      if Ipaddr.V4.Prefix.mem dst prefix
+      if Ipaddr.Prefix.mem dst prefix
       then match acc with
-        | Some (bits, _) when bits >= Ipaddr.V4.Prefix.bits prefix -> acc
-        | _ -> Some (Ipaddr.V4.Prefix.bits prefix, peer)
+        | Some (bits, _) when bits >= Ipaddr.Prefix.bits prefix -> acc
+        | _ -> Some (Ipaddr.Prefix.bits prefix, peer)
       else acc in
     List.fold_left fn acc peer.Wgd_cli.allowed in
   List.fold_left fn None state.cfg.peers |> Option.map snd
 
-let next_hop state dst =
-  if Ipaddr.V4.Prefix.mem dst state.inner.Inner.cidr
-  then Some dst else state.gateway
+let v4 x = Ipaddr.V4 x
+let v6 x = Ipaddr.V6 x
+
+let next_hop state dst = match dst, state.inner.Inner.cidrv6 with
+  | Ipaddr.V4 dst, _ ->
+    if Ipaddr.V4.Prefix.mem dst state.inner.Inner.cidr
+    then Some (Ipaddr.V4 dst) else Option.map v4 state.gateway
+  | Ipaddr.V6 dst, Some cidr ->
+    if Ipaddr.V6.Prefix.mem dst cidr
+    then Some (Ipaddr.V6 dst) else Option.map v6 state.gateway6
+  | Ipaddr.V6 _, _ -> None
 
 let to_private state pkt =
   let { Slice.buf; off; _ } = pkt in
   match Nat.decode ~off (Bytes.unsafe_to_string buf) with
   | Error _ -> ()
-  | Ok hdr ->
-    match next_hop state hdr.Nat.dst with
-    | Some hop -> Inner.send state.inner hop pkt
-    | None -> Logs.debug (fun m -> m "No route to %a" Ipaddr.V4.pp hdr.Nat.dst)
+  | Ok ({ Nat.dst= Ipaddr.V4 dst; _ } as hdr) ->
+    begin match next_hop state hdr.Nat.dst with
+    | Some (Ipaddr.V4 hop) -> Inner.sendv4 state.inner hop pkt
+    | Some (Ipaddr.V6 hop) -> Inner.sendv6 state.inner hop pkt
+    | None -> Logs.debug (fun m -> m "No route to %a" Ipaddr.V4.pp dst) end
+  | Ok _ -> assert false (* TODO *)
 
 let string_of_slice { Slice.buf; off; len } =
   let padded = (len + 15) land (lnot 15) in
@@ -131,7 +142,7 @@ and deliver state ~timestamp ~now public buf len =
     | Error _ -> Logs.debug (fun m -> m "Invalid packet from the tunnel")
     | Ok hdr when hdr.Nat.len > len -> Logs.warn (fun m -> m "Dishonest packet size from the tunnel")
     | Ok hdr when not (allowed peer hdr.Nat.src) ->
-      Logs.warn (fun m -> m "Packet from %a is not allowed by the peer" Ipaddr.V4.pp hdr.Nat.src)
+      Logs.warn (fun m -> m "Packet from %a is not allowed by the peer" Ipaddr.pp hdr.Nat.src)
     | Ok hdr ->
       match route state hdr.Nat.dst with
       | Some peer' when peer' == peer ->
@@ -147,10 +158,10 @@ let forward state ~timestamp ~now slice =
   match Nat.decode ~off (Bytes.unsafe_to_string buf) with
   | Error _ -> Logs.debug (fun m -> m "Invalid packet from the private network")
   | Ok hdr when hdr.Nat.len > len -> Logs.debug (fun m -> m "Truncated packet from the private network")
-  | Ok hdr when Ipaddr.V4.compare hdr.Nat.dst address = 0 -> ()
+  | Ok { dst= Ipaddr.V4 dst; _ } when Ipaddr.V4.compare dst address = 0 -> ()
   | Ok hdr ->
     match route state hdr.Nat.dst with
-    | None -> Logs.debug (fun m -> m "No peer for %a" Ipaddr.V4.pp hdr.Nat.dst)
+    | None -> Logs.debug (fun m -> m "No peer for %a" Ipaddr.pp hdr.Nat.dst)
     | Some _ when hdr.Nat.len > state.cfg.mtu && hdr.Nat.df ->
       to_private state (too_big buf ~src:address ~mtu:state.cfg.mtu |> SBytes.make)
     | Some peer -> to_peer state ~timestamp ~now peer slice
@@ -201,7 +212,7 @@ let run _quiet cfg (cidr4, gateway4, ipv6, ipv6_gateway) (private_cidr, gateway)
   let bruit = Bruit.create cfg.identity in
   let peers = Hashtbl.create 0x10 in
   let rx = Bytes.create 0x10_000 in
-  let state = { cfg; bruit; outer; inner; gateway; peers; rx } in
+  let state = { cfg; bruit; outer; inner; gateway; gateway6= None; peers; rx } in
   Logs.info (fun m -> m "Our public key: %s"
     (Base64.encode_string (Zostera.octets_of_public (Zostera.public cfg.identity))));
   let add peer =

@@ -4,7 +4,7 @@ let error_msgf fmt = Fmt.kstr (fun msg -> Error (`Msg msg)) fmt
 type peer =
   { public : Zostera.public
   ; psk : Zostera.psk option
-  ; allowed : Ipaddr.V4.Prefix.t list }
+  ; allowed : Ipaddr.Prefix.t list }
 
 type cfg =
   { identity : Zostera.t
@@ -25,7 +25,7 @@ let decode_key str =
 let peer =
   let ( let* ) = Result.bind in
   let prefixes str =
-    let fn acc cidr = match acc, Ipaddr.V4.Prefix.of_string cidr with
+    let fn acc cidr = match acc, Ipaddr.Prefix.of_string cidr with
       | Ok acc, Ok prefix -> Ok (prefix :: acc)
       | (Error _ as err), _ | _, (Error _ as err) -> err in
     let* allowed = List.fold_left fn (Ok []) (String.split_on_char ',' str) in
@@ -46,7 +46,7 @@ let peer =
   let pp ppf { public; allowed; _ } =
     Fmt.pf ppf "%s:%a"
       (Base64.encode_string (Zostera.octets_of_public public))
-      Fmt.(list ~sep:(any ",") Ipaddr.V4.Prefix.pp) allowed in
+      Fmt.(list ~sep:(any ",") Ipaddr.Prefix.pp) allowed in
   Arg.conv (parser, pp)
 
 let peers =
