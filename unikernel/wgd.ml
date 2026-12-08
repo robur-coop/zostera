@@ -248,18 +248,18 @@ let rng =
   let finally = Mirage_crypto_rng_mkernel.kill in
   Mkernel.map fn Mkernel.[] |> Mkernel.finally finally
 
-let run _quiet cfg (cidr4, gateway4, ipv6, ipv6_gateway) (private_cidr, gateway) _metrics =
+let run _quiet cfg (cidr4, gateway4, ipv6, ipv6_gateway) (private_cidr, gateway, cidrv6, gateway6) _metrics =
   let on_udp from ds pkt = Events.push events (`Out (from, ds, pkt)) in
   let on_ipv4 pkt = Events.push events (`In pkt) in
   let outer = Outer.device ~name:"service" ?ipv6 ?ipv6_gateway ?gateway:gateway4 ~port:cfg.Wgd_cli.port
     ~handler:on_udp cidr4 in
-  let inner = Inner.device ~name:"private" ~handler:on_ipv4 private_cidr in
+  let inner = Inner.device ~name:"private" ~handler:on_ipv4 private_cidr ?cidrv6 in
   Mkernel.(run [ rng; outer; inner; _metrics ])
   @@ fun _rng outer inner _metrics () ->
   let bruit = Bruit.create cfg.identity in
   let peers = Hashtbl.create 0x10 in
   let rx = Bytes.create 0x10_000 in
-  let state = { cfg; bruit; outer; inner; gateway; gateway6= None; peers; rx } in
+  let state = { cfg; bruit; outer; inner; gateway; gateway6; peers; rx } in
   Logs.info (fun m -> m "Our public key: %s"
     (Base64.encode_string (Zostera.octets_of_public (Zostera.public cfg.identity))));
   let add peer =
@@ -291,6 +291,17 @@ let private_ipv4 =
   & opt (some cidr4) None
   & info [ "private-ipv4" ] ~doc ~docs:docs_private ~docv:"CIDRV4"
 
+let private_ipv6 =
+  let doc =
+    "Our IPv6 address (with its prefix) on the private network. The host must \
+     route the addresses of our peers through it."
+  in
+  let cidr6 = Arg.conv (Ipaddr.V6.Prefix.of_string, Ipaddr.V6.Prefix.pp) in
+  let open Arg in
+  value
+  & opt (some cidr6) None
+  & info [ "private-ipv6" ] ~doc ~docs:docs_private ~docv:"CIDRV6"
+
 let private_ipv4_gateway =
   let doc =
     "The gateway on the private network to which we send packets from our \
@@ -301,6 +312,17 @@ let private_ipv4_gateway =
   value
   & opt (some ipv4) None
   & info [ "private-ipv4-gateway" ] ~doc ~docs:docs_private ~docv:"IPV4"
+
+let private_ipv6_gateway =
+  let doc =
+    "The gateway on the private network to which we send packets from our \
+     peers which are not on the private network (usually, the host)."
+  in
+  let ipv6 = Arg.conv (Ipaddr.V6.of_string, Ipaddr.V6.pp) in
+  let open Arg in
+  value
+  & opt (some ipv6) None
+  & info [ "private-ipv6-gateway" ] ~doc ~docs:docs_private ~docv:"IPV6"
 
 let ipv6 =
   let parser str = match String.lowercase_ascii str with
@@ -329,9 +351,11 @@ let setup_service =
 
 let setup_private =
   let open Term in
-  const (fun cidr4 gateway4 -> (cidr4, gateway4))
+  const (fun cidr4 gateway4 ipv6 ipv6_gateway -> (cidr4, gateway4, ipv6, ipv6_gateway))
   $ private_ipv4
   $ private_ipv4_gateway
+  $ private_ipv6
+  $ private_ipv6_gateway
 
 let docs_metrics = "METRICS"
 
