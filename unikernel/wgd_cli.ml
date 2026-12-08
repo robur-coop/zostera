@@ -30,11 +30,17 @@ let peer =
       | (Error _ as err), _ | _, (Error _ as err) -> err in
     let* allowed = List.fold_left fn (Ok []) (String.split_on_char ',' str) in
     Ok (List.rev allowed) in
+  let cut str idx =
+    let l = String.sub str 0 idx in
+    let r = String.sub str (idx + 1) (String.length str - idx - 1) in
+    (l, r) in
   let parser str =
-    let* public, allowed, psk = match String.split_on_char ':' str with
-      | [ public; allowed ] -> Ok (public, allowed, None)
-      | [ public; allowed; psk ] -> Ok (public, allowed, Some psk)
-      | _ -> Error (msgf "Invalid peer %S (expected PUBKEY:CIDR,...[:PSK])" str) in
+    let* public, rem = match String.index_opt str ':' with
+      | Some idx -> Ok (cut str idx)
+      | None -> error_msgf "Invalid peer %S (expected PUBKEY:CIDR,...[:PSK])" str in
+    let allowed, psk = match Option.map (cut rem) (String.rindex_opt rem ':') with
+      | Some (allowed, psk) when Result.is_ok (decode_key psk) -> allowed, Some psk
+      | _ -> rem, None in
     let* public = decode_key public in
     let* allowed = prefixes allowed in
     let* psk = match psk with

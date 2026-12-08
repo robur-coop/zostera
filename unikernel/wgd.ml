@@ -61,6 +61,27 @@ let too_big buf ~src ~mtu =
   Bytes.set_uint16_be pkt 10 (checksum pkt ~off:0 ~len:20);
   pkt
 
+let too_big6 buf ~len ~src ~mtu =
+  let quoted = Int.min len (1280 - 48) in
+  let plen = 8 + quoted in
+  let pkt = Bytes.make (40 + plen) '\000' in
+  Bytes.blit_string (Ipaddr.V6.to_octets src) 0 pkt 0 16;
+  Bytes.blit buf 8 pkt 24 16;
+  (* pseudo-header *)
+  Bytes.set_int32_be pkt 0 (Int32.of_int plen);
+  Bytes.set_int32_be pkt 4 58l;
+  Bytes.set_uint8 pkt 40 2;
+  Bytes.set_int32_be pkt 44 (Int32.of_int mtu);
+  Bytes.blit buf 0 pkt 48 quoted;
+  (* checksum *)
+  Bytes.set_uint16_be pkt 32 (checksum pkt ~off:0 ~len:(40 + plen));
+  (* real IPv6 header *)
+  Bytes.set_int32_be pkt 0 0x60000000l;
+  Bytes.set_uint16_be pkt 4 plen;
+  Bytes.set_uint8 pkt 6 58;
+  Bytes.set_uint8 pkt 7 64;
+  pkt
+
 let events = Events.create ()
 
 type state =
@@ -110,6 +131,20 @@ let to_private state pkt =
     | Some (Ipaddr.V6 hop) -> Inner.sendv6 state.inner hop pkt
     | None -> Logs.debug (fun m -> m "No route to %a" Ipaddr.pp dst) end
 
+let forwardable { Nat.src; dst; _ } =
+  let fn = function
+    | Ipaddr.V4 _ -> true
+    | Ipaddr.V6 ipv6 ->
+      not (Ipaddr.V6.is_multicast ipv6 || Ipaddr.V6.Prefix.(mem ipv6 link)) in
+  fn src && fn dst
+
+let decr_hop_limit { Nat.dst; _ } buf ~off = match dst with
+  | Ipaddr.V4 _ -> true
+  | Ipaddr.V6 _ ->
+    let hlim = Bytes.get_uint8 buf (off + 7) in
+    if hlim > 1 then Bytes.set_uint8 buf (off + 7) (hlim - 1);
+    hlim > 1
+
 let string_of_slice { Slice.buf; off; len } =
   let padded = (len + 15) land (lnot 15) in
   if off = 0 && (Bytes.length buf = len || Bytes.length buf = padded)
@@ -131,7 +166,8 @@ and to_peer state ~timestamp ~now peer pkt =
     match Bruit.write state.bruit ~timestamp ~now peer.Wgd_cli.public data with
     | Ok actions -> run state ~timestamp ~now actions
     | Error err -> Logs.warn (fun m -> m "%a" Zostera.pp_error err) in
-  List.iter write (Nat.fragment pkt ~mtu:state.cfg.mtu)
+  if SBytes.get_uint8 pkt 0 lsr 4 = 6 then write pkt
+  else List.iter write (Nat.fragment pkt ~mtu:state.cfg.mtu)
 
 and deliver state ~timestamp ~now public buf len =
   match Hashtbl.find_opt state.peers (key public) with
@@ -139,6 +175,10 @@ and deliver state ~timestamp ~now public buf len =
   | Some peer ->
     match Nat.decode (Bytes.unsafe_to_string buf) with
     | Error _ -> Logs.debug (fun m -> m "Invalid packet from the tunnel")
+    | Ok hdr when not (forwardable hdr) ->
+      Logs.debug (fun m -> m "Packet not forwardable")
+    | Ok hdr when not (decr_hop_limit hdr buf ~off:0) ->
+      Logs.debug (fun m -> m "Hop limit exceeded")
     | Ok hdr when hdr.Nat.len > len -> Logs.warn (fun m -> m "Dishonest packet size from the tunnel")
     | Ok hdr when not (allowed peer hdr.Nat.src) ->
       Logs.warn (fun m -> m "Packet from %a is not allowed by the peer" Ipaddr.pp hdr.Nat.src)
@@ -157,12 +197,20 @@ let forward state ~timestamp ~now slice =
   match Nat.decode ~off (Bytes.unsafe_to_string buf) with
   | Error _ -> Logs.debug (fun m -> m "Invalid packet from the private network")
   | Ok hdr when hdr.Nat.len > len -> Logs.debug (fun m -> m "Truncated packet from the private network")
+  | Ok hdr when not (forwardable hdr) -> Logs.debug (fun m -> m "Packet not forwardable")
+  | Ok hdr when not (decr_hop_limit hdr buf ~off) -> Logs.debug (fun m -> m "Hop limit exceeded")
   | Ok { dst= Ipaddr.V4 dst; _ } when Ipaddr.V4.compare dst address = 0 -> ()
   | Ok hdr ->
     match route state hdr.Nat.dst with
     | None -> Logs.debug (fun m -> m "No peer for %a" Ipaddr.pp hdr.Nat.dst)
     | Some _ when hdr.Nat.len > state.cfg.mtu && hdr.Nat.df ->
-      to_private state (too_big buf ~src:address ~mtu:state.cfg.mtu |> SBytes.make)
+      let mtu = state.cfg.mtu in
+      begin match hdr.Nat.dst, state.inner.Inner.cidrv6 with
+      | Ipaddr.V4 _, _ -> to_private state (too_big buf ~src:address ~mtu:state.cfg.mtu |> SBytes.make)
+      | Ipaddr.V6 _, Some cidr ->
+        let src = Ipaddr.V6.Prefix.address cidr in
+        to_private state (too_big6 buf ~len:hdr.Nat.len ~src ~mtu |> SBytes.make)
+      | Ipaddr.V6 _, None -> () end
     | Some peer -> to_peer state ~timestamp ~now peer slice
 
 let _1ms = 1_000_000
