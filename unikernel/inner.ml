@@ -12,7 +12,9 @@ type t =
   ; arp : ARPv4.t
   ; ipv6 : (Mnet.IPv6.t * Mnet.IPv6.daemon) option
   ; cidrv6 : Ipaddr.V6.Prefix.t option
-  ; cidr : Ipaddr.V4.Prefix.t }
+  ; cidr : Ipaddr.V4.Prefix.t
+  ; orphans : unit Miou.orphans
+  ; pending : (Ipaddr.V4.t, int) Hashtbl.t }
 
 let device ~name ~handler:fn ?cidrv6 cidr =
   let fn net () =
@@ -58,7 +60,8 @@ let device ~name ~handler:fn ?cidrv6 cidr =
               end
          | Ethernet.IPv6 -> () in
       Ethernet.set_handler eth handler;
-      Ok { ethd; arpd; eth; arp; ipv6; cidr; cidrv6 } in
+      let orphans = Miou.orphans () and pending = Hashtbl.create 0x7ff in
+      Ok { ethd; arpd; eth; arp; ipv6; cidr; cidrv6; orphans; pending } in
     match connect () with
     | Ok inner -> inner
     | Error `MTU_too_small -> Fmt.failwith "%s: MTU too small" name in
@@ -68,23 +71,50 @@ let device ~name ~handler:fn ?cidrv6 cidr =
     Ethernet.kill t.ethd in
   Mkernel.(map fn [ net name ]) |> Mkernel.finally finally
 
+let rec clean_up orphans = match Miou.care orphans with
+  | None | Some None -> ()
+  | Some (Some prm) ->
+    begin match Miou.await prm with
+    | Ok () -> clean_up orphans
+    | Error exn ->
+      Log.warn (fun m -> m "Unexpected exception from ARPv4 resolution promise: %a" Fmt.exn exn);
+      clean_up orphans end
+
+let transmitv4 inner mac slice =
+  let send { Slice.buf; off; len } =
+    let fn bstr = Bstr.blit_from_bytes buf ~src_off:off bstr ~dst_off:0 ~len; len in
+    Ethernet.write_directly_into inner.eth ~len ~dst:mac ~protocol:Ethernet.IPv4 fn in
+  List.iter send (Nat.fragment slice ~mtu:(Ethernet.mtu inner.eth))
+
+let _MAX_PENDING = 16
+
+let resolve_and_transmit inner dst { Slice.buf; off; len } =
+  let pending = Option.value ~default:0 (Hashtbl.find_opt inner.pending dst) in
+  if pending >= _MAX_PENDING
+  then Log.debug (fun m -> m "Too many packets are waiting for %a" Ipaddr.V4.pp dst)
+  else begin
+    let slice = SBytes.make (Bytes.sub buf off len) in (* NOTE(dinosaure): the copy is important here. *)
+    Hashtbl.replace inner.pending dst (pending + 1);
+    let finally () = match Hashtbl.find_opt inner.pending dst with
+      | Some n when n > 1 -> Hashtbl.replace inner.pending dst (n - 1)
+      | _ -> Hashtbl.remove inner.pending dst in
+    ignore @@ Miou.async ~orphans:inner.orphans @@ fun () ->
+    Fun.protect ~finally @@ fun () ->
+    match ARPv4.query inner.arp dst with
+    | Ok mac -> transmitv4 inner mac slice
+    | Error err ->
+      Log.debug (fun m -> m "Impossible to reach %a: %a" Ipaddr.V4.pp dst ARPv4.pp_error err)
+  end
+
 let sendv4 inner dst slice =
+  clean_up inner.orphans;
   let mtu = Ethernet.mtu inner.eth in
   let df = SBytes.get_uint16_be slice 6 land 0x4000 <> 0 in
   if SBytes.length slice > mtu && df
   then Log.warn (fun m -> m "Packet too bug for %a (%d byte(s))" Ipaddr.V4.pp dst (SBytes.length slice))
-  else
-    let mac = match ARPv4.ask inner.arp dst with
-      | Some mac -> Ok mac
-      | None -> ARPv4.query inner.arp dst in
-    match mac with
-    | Ok mac ->
-      let send { Slice.buf; off; len }=
-        let fn bstr = Bstr.blit_from_bytes buf ~src_off:off bstr ~dst_off:0 ~len; len in
-        Ethernet.write_directly_into inner.eth ~len ~dst:mac ~protocol:Ethernet.IPv4 fn in
-      List.iter send (Nat.fragment slice ~mtu)
-    | Error err ->
-      Log.warn (fun m -> m "Impossible to reach %a: %a" Ipaddr.V4.pp dst ARPv4.pp_error err)
+  else match ARPv4.ask inner.arp dst with
+    | Some mac -> transmitv4 inner mac slice
+    | None -> resolve_and_transmit inner dst slice
 
 let sendv6 inner dst { Slice.buf; off; len } =
   match inner.ipv6 with
