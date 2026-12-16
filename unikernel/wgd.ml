@@ -61,6 +61,27 @@ let too_big buf ~src ~mtu =
   Bytes.set_uint16_be pkt 10 (checksum pkt ~off:0 ~len:20);
   pkt
 
+let too_big6 buf ~len ~src ~mtu =
+  let quoted = Int.min len (1280 - 48) in
+  let plen = 8 + quoted in
+  let pkt = Bytes.make (40 + plen) '\000' in
+  Bytes.blit_string (Ipaddr.V6.to_octets src) 0 pkt 8 16;
+  Bytes.blit buf 8 pkt 24 16;
+  (* pseudo-header *)
+  Bytes.set_int32_be pkt 0 (Int32.of_int plen);
+  Bytes.set_int32_be pkt 4 58l;
+  Bytes.set_uint8 pkt 40 2;
+  Bytes.set_int32_be pkt 44 (Int32.of_int mtu);
+  Bytes.blit buf 0 pkt 48 quoted;
+  (* checksum *)
+  Bytes.set_uint16_be pkt 42 (checksum pkt ~off:0 ~len:(40 + plen));
+  (* real IPv6 header *)
+  Bytes.set_int32_be pkt 0 0x60000000l;
+  Bytes.set_uint16_be pkt 4 plen;
+  Bytes.set_uint8 pkt 6 58;
+  Bytes.set_uint8 pkt 7 64;
+  pkt
+
 let events = Events.create ()
 
 type state =
@@ -69,36 +90,60 @@ type state =
   ; outer : Outer.t
   ; inner : Inner.t
   ; gateway : Ipaddr.V4.t option
+  ; gateway6 : Ipaddr.V6.t option
   ; peers : (string, Wgd_cli.peer) Hashtbl.t
   ; rx : bytes }
 
 let key public = Zostera.octets_of_public public
 
-let allowed peer ipaddr = List.exists (Ipaddr.V4.Prefix.mem ipaddr) peer.Wgd_cli.allowed
+let allowed peer ipaddr = List.exists (Ipaddr.Prefix.mem ipaddr) peer.Wgd_cli.allowed
 
 let route state dst =
   let fn acc peer =
     let fn acc prefix =
-      if Ipaddr.V4.Prefix.mem dst prefix
+      if Ipaddr.Prefix.mem dst prefix
       then match acc with
-        | Some (bits, _) when bits >= Ipaddr.V4.Prefix.bits prefix -> acc
-        | _ -> Some (Ipaddr.V4.Prefix.bits prefix, peer)
+        | Some (bits, _) when bits >= Ipaddr.Prefix.bits prefix -> acc
+        | _ -> Some (Ipaddr.Prefix.bits prefix, peer)
       else acc in
     List.fold_left fn acc peer.Wgd_cli.allowed in
   List.fold_left fn None state.cfg.peers |> Option.map snd
 
-let next_hop state dst =
-  if Ipaddr.V4.Prefix.mem dst state.inner.Inner.cidr
-  then Some dst else state.gateway
+let v4 x = Ipaddr.V4 x
+let v6 x = Ipaddr.V6 x
+
+let next_hop state dst = match dst, state.inner.Inner.cidrv6 with
+  | Ipaddr.V4 dst, _ ->
+    if Ipaddr.V4.Prefix.mem dst state.inner.Inner.cidr
+    then Some (Ipaddr.V4 dst) else Option.map v4 state.gateway
+  | Ipaddr.V6 dst, Some cidr ->
+    if Ipaddr.V6.Prefix.mem dst cidr
+    then Some (Ipaddr.V6 dst) else Option.map v6 state.gateway6
+  | Ipaddr.V6 _, _ -> None
 
 let to_private state pkt =
   let { Slice.buf; off; _ } = pkt in
   match Nat.decode ~off (Bytes.unsafe_to_string buf) with
   | Error _ -> ()
-  | Ok hdr ->
-    match next_hop state hdr.Nat.dst with
-    | Some hop -> Inner.send state.inner hop pkt
-    | None -> Logs.debug (fun m -> m "No route to %a" Ipaddr.V4.pp hdr.Nat.dst)
+  | Ok ({ Nat.dst; _ } as hdr) ->
+    begin match next_hop state hdr.Nat.dst with
+    | Some (Ipaddr.V4 hop) -> Inner.sendv4 state.inner hop pkt
+    | Some (Ipaddr.V6 hop) -> Inner.sendv6 state.inner hop pkt
+    | None -> Logs.debug (fun m -> m "No route to %a" Ipaddr.pp dst) end
+
+let forwardable { Nat.src; dst; _ } =
+  let fn = function
+    | Ipaddr.V4 _ -> true
+    | Ipaddr.V6 ipv6 ->
+      not (Ipaddr.V6.is_multicast ipv6 || Ipaddr.V6.Prefix.(mem ipv6 link)) in
+  fn src && fn dst
+
+let decr_hop_limit { Nat.dst; _ } buf ~off = match dst with
+  | Ipaddr.V4 _ -> true
+  | Ipaddr.V6 _ ->
+    let hlim = Bytes.get_uint8 buf (off + 7) in
+    if hlim > 1 then Bytes.set_uint8 buf (off + 7) (hlim - 1);
+    hlim > 1
 
 let string_of_slice { Slice.buf; off; len } =
   let padded = (len + 15) land (lnot 15) in
@@ -121,7 +166,8 @@ and to_peer state ~timestamp ~now peer pkt =
     match Bruit.write state.bruit ~timestamp ~now peer.Wgd_cli.public data with
     | Ok actions -> run state ~timestamp ~now actions
     | Error err -> Logs.warn (fun m -> m "%a" Zostera.pp_error err) in
-  List.iter write (Nat.fragment pkt ~mtu:state.cfg.mtu)
+  if SBytes.get_uint8 pkt 0 lsr 4 = 6 then write pkt
+  else List.iter write (Nat.fragment pkt ~mtu:state.cfg.mtu)
 
 and deliver state ~timestamp ~now public buf len =
   match Hashtbl.find_opt state.peers (key public) with
@@ -129,9 +175,13 @@ and deliver state ~timestamp ~now public buf len =
   | Some peer ->
     match Nat.decode (Bytes.unsafe_to_string buf) with
     | Error _ -> Logs.debug (fun m -> m "Invalid packet from the tunnel")
+    | Ok hdr when not (forwardable hdr) ->
+      Logs.debug (fun m -> m "Packet not forwardable")
+    | Ok hdr when not (decr_hop_limit hdr buf ~off:0) ->
+      Logs.debug (fun m -> m "Hop limit exceeded")
     | Ok hdr when hdr.Nat.len > len -> Logs.warn (fun m -> m "Dishonest packet size from the tunnel")
     | Ok hdr when not (allowed peer hdr.Nat.src) ->
-      Logs.warn (fun m -> m "Packet from %a is not allowed by the peer" Ipaddr.V4.pp hdr.Nat.src)
+      Logs.warn (fun m -> m "Packet from %a is not allowed by the peer" Ipaddr.pp hdr.Nat.src)
     | Ok hdr ->
       match route state hdr.Nat.dst with
       | Some peer' when peer' == peer ->
@@ -147,12 +197,20 @@ let forward state ~timestamp ~now slice =
   match Nat.decode ~off (Bytes.unsafe_to_string buf) with
   | Error _ -> Logs.debug (fun m -> m "Invalid packet from the private network")
   | Ok hdr when hdr.Nat.len > len -> Logs.debug (fun m -> m "Truncated packet from the private network")
-  | Ok hdr when Ipaddr.V4.compare hdr.Nat.dst address = 0 -> ()
+  | Ok hdr when not (forwardable hdr) -> Logs.debug (fun m -> m "Packet not forwardable")
+  | Ok hdr when not (decr_hop_limit hdr buf ~off) -> Logs.debug (fun m -> m "Hop limit exceeded")
+  | Ok { dst= Ipaddr.V4 dst; _ } when Ipaddr.V4.compare dst address = 0 -> ()
   | Ok hdr ->
     match route state hdr.Nat.dst with
-    | None -> Logs.debug (fun m -> m "No peer for %a" Ipaddr.V4.pp hdr.Nat.dst)
+    | None -> Logs.debug (fun m -> m "No peer for %a" Ipaddr.pp hdr.Nat.dst)
     | Some _ when hdr.Nat.len > state.cfg.mtu && hdr.Nat.df ->
-      to_private state (too_big buf ~src:address ~mtu:state.cfg.mtu |> SBytes.make)
+      let mtu = state.cfg.mtu in
+      begin match hdr.Nat.dst, state.inner.Inner.cidrv6 with
+      | Ipaddr.V4 _, _ -> to_private state (too_big buf ~src:address ~mtu:state.cfg.mtu |> SBytes.make)
+      | Ipaddr.V6 _, Some cidr ->
+        let src = Ipaddr.V6.Prefix.address cidr in
+        to_private state (too_big6 buf ~len:hdr.Nat.len ~src ~mtu |> SBytes.make)
+      | Ipaddr.V6 _, None -> () end
     | Some peer -> to_peer state ~timestamp ~now peer slice
 
 let _1ms = 1_000_000
@@ -190,18 +248,18 @@ let rng =
   let finally = Mirage_crypto_rng_mkernel.kill in
   Mkernel.map fn Mkernel.[] |> Mkernel.finally finally
 
-let run _quiet cfg (cidr4, gateway4) (private_cidr, gateway) _metrics =
+let run _quiet cfg (cidr4, gateway4, ipv6, ipv6_gateway) (private_cidr, gateway, cidrv6, gateway6) _metrics =
   let on_udp from ds pkt = Events.push events (`Out (from, ds, pkt)) in
   let on_ipv4 pkt = Events.push events (`In pkt) in
-  let outer = Outer.device ~name:"service" ?gateway:gateway4 ~port:cfg.Wgd_cli.port
+  let outer = Outer.device ~name:"service" ?ipv6 ?ipv6_gateway ?gateway:gateway4 ~port:cfg.Wgd_cli.port
     ~handler:on_udp cidr4 in
-  let inner = Inner.device ~name:"private" ~handler:on_ipv4 private_cidr in
+  let inner = Inner.device ~name:"private" ~handler:on_ipv4 private_cidr ?cidrv6 in
   Mkernel.(run [ rng; outer; inner; _metrics ])
   @@ fun _rng outer inner _metrics () ->
   let bruit = Bruit.create cfg.identity in
   let peers = Hashtbl.create 0x10 in
   let rx = Bytes.create 0x10_000 in
-  let state = { cfg; bruit; outer; inner; gateway; peers; rx } in
+  let state = { cfg; bruit; outer; inner; gateway; gateway6; peers; rx } in
   Logs.info (fun m -> m "Our public key: %s"
     (Base64.encode_string (Zostera.octets_of_public (Zostera.public cfg.identity))));
   let add peer =
@@ -233,6 +291,17 @@ let private_ipv4 =
   & opt (some cidr4) None
   & info [ "private-ipv4" ] ~doc ~docs:docs_private ~docv:"CIDRV4"
 
+let private_ipv6 =
+  let doc =
+    "Our IPv6 address (with its prefix) on the private network. The host must \
+     route the addresses of our peers through it."
+  in
+  let cidr6 = Arg.conv (Ipaddr.V6.Prefix.of_string, Ipaddr.V6.Prefix.pp) in
+  let open Arg in
+  value
+  & opt (some cidr6) None
+  & info [ "private-ipv6" ] ~doc ~docs:docs_private ~docv:"CIDRV6"
+
 let private_ipv4_gateway =
   let doc =
     "The gateway on the private network to which we send packets from our \
@@ -244,17 +313,49 @@ let private_ipv4_gateway =
   & opt (some ipv4) None
   & info [ "private-ipv4-gateway" ] ~doc ~docs:docs_private ~docv:"IPV4"
 
+let private_ipv6_gateway =
+  let doc =
+    "The gateway on the private network to which we send packets from our \
+     peers which are not on the private network (usually, the host)."
+  in
+  let ipv6 = Arg.conv (Ipaddr.V6.of_string, Ipaddr.V6.pp) in
+  let open Arg in
+  value
+  & opt (some ipv6) None
+  & info [ "private-ipv6-gateway" ] ~doc ~docs:docs_private ~docv:"IPV6"
+
+let ipv6 =
+  let parser str = match String.lowercase_ascii str with
+    | "eui64" -> Ok Mnet.IPv6.EUI64
+    | "random" -> Ok Mnet.IPv6.Random
+    | str ->
+      let ( let* ) = Result.bind in
+      let* ipv6 = Ipaddr.V6.Prefix.of_string str in
+      Ok (Mnet.IPv6.Static ipv6) in
+  let pp ppf = function
+    | Mnet.IPv6.EUI64 -> Fmt.string ppf "eui64"
+    | Mnet.IPv6.Random -> Fmt.string ppf "random"
+    | Mnet.IPv6.Static ipv6 -> Ipaddr.V6.Prefix.pp ppf ipv6 in
+  let ipv6 = Arg.conv (parser, pp) in
+  let doc = "The IPv6 address of the unikernel" in
+  let open Arg in
+  value & opt (some ipv6) None & info [ "ipv6" ] ~doc ~docv:"IPv6"
+
 let setup_service =
   let open Term in
-  const (fun cidr4 gateway4 -> (cidr4, gateway4))
+  const (fun cidr4 gateway4 ipv6 ipv6_gateway -> (cidr4, gateway4, ipv6, ipv6_gateway))
   $ Mnet_cli.ipv4
   $ Mnet_cli.ipv4_gateway
+  $ ipv6
+  $ Mnet_cli.ipv6_gateway
 
 let setup_private =
   let open Term in
-  const (fun cidr4 gateway4 -> (cidr4, gateway4))
+  const (fun cidr4 gateway4 ipv6 ipv6_gateway -> (cidr4, gateway4, ipv6, ipv6_gateway))
   $ private_ipv4
   $ private_ipv4_gateway
+  $ private_ipv6
+  $ private_ipv6_gateway
 
 let docs_metrics = "METRICS"
 

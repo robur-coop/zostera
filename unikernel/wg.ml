@@ -72,7 +72,9 @@ type state =
   ; rx : bytes
   ; mutable last_expire : int }
 
-let allowed cfg ipaddr = List.exists (Ipaddr.V4.Prefix.mem ipaddr) cfg.Wg_cli.allowed
+let allowed cfg = function
+  | Ipaddr.V4 ipv4 -> List.exists (Ipaddr.V4.Prefix.mem ipv4) cfg.Wg_cli.allowed
+  | Ipaddr.V6 _ -> assert false
 
 let run state ~now actions =
   let fn = function
@@ -94,20 +96,20 @@ let string_of_slice { Slice.buf; off; len } =
 let forward state ~timestamp ~now slice =
   let gateway = Ipaddr.V4.Prefix.address state.inner.Inner.cidr in
   let { Slice.buf; off; _ } = slice in
-  match Nat.decode ~off (Bytes.unsafe_to_string buf) with
+  match Nat.decode4 ~off (Bytes.unsafe_to_string buf) with
   | Error _ -> Logs.debug (fun m -> m "Invalid packet from the private network")
-  | Ok hdr when Ipaddr.V4.compare hdr.Nat.dst gateway = 0 -> ()
-  | Ok hdr when Ipaddr.V4.Prefix.mem hdr.Nat.dst state.inner.Inner.cidr -> ()
-  | Ok hdr when not (Ipaddr.V4.Prefix.mem hdr.Nat.src state.inner.cidr) ->
-    Logs.warn (fun m -> m "Spoofed source %a from the private network" Ipaddr.V4.pp hdr.Nat.src)
+  | Ok hdr when Ipaddr.V4.compare hdr.Nat.dst4 gateway = 0 -> ()
+  | Ok hdr when Ipaddr.V4.Prefix.mem hdr.Nat.dst4 state.inner.Inner.cidr -> ()
+  | Ok hdr when not (Ipaddr.V4.Prefix.mem hdr.Nat.src4 state.inner.cidr) ->
+    Logs.warn (fun m -> m "Spoofed source %a from the private network" Ipaddr.V4.pp hdr.Nat.src4)
   | Ok hdr when hdr.Nat.len > state.cfg.mtu && hdr.Nat.df ->
     let pkt = too_big buf ~src:gateway ~mtu:state.cfg.mtu in
-    Inner.send state.inner hdr.Nat.src (SBytes.make pkt)
+    Inner.sendv4 state.inner hdr.Nat.src4 (SBytes.make pkt)
   | Ok hdr ->
     let mss = state.cfg.mtu - 40 in
     match Nat.outbound state.nat ~hdr ~now ~mss slice with
     | Error err ->
-      Logs.debug (fun m -> m "Drop a packet to %a: %a" Ipaddr.V4.pp hdr.Nat.dst Nat.pp_error err)
+      Logs.debug (fun m -> m "Drop a packet to %a: %a" Ipaddr.V4.pp hdr.Nat.dst4 Nat.pp_error err)
     | Ok len ->
       let write slice =
         let data = string_of_slice slice in

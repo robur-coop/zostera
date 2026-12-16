@@ -4,7 +4,7 @@ let error_msgf fmt = Fmt.kstr (fun msg -> Error (`Msg msg)) fmt
 type peer =
   { public : Zostera.public
   ; psk : Zostera.psk option
-  ; allowed : Ipaddr.V4.Prefix.t list }
+  ; allowed : Ipaddr.Prefix.t list }
 
 type cfg =
   { identity : Zostera.t
@@ -25,16 +25,22 @@ let decode_key str =
 let peer =
   let ( let* ) = Result.bind in
   let prefixes str =
-    let fn acc cidr = match acc, Ipaddr.V4.Prefix.of_string cidr with
+    let fn acc cidr = match acc, Ipaddr.Prefix.of_string cidr with
       | Ok acc, Ok prefix -> Ok (prefix :: acc)
       | (Error _ as err), _ | _, (Error _ as err) -> err in
     let* allowed = List.fold_left fn (Ok []) (String.split_on_char ',' str) in
     Ok (List.rev allowed) in
+  let cut str idx =
+    let l = String.sub str 0 idx in
+    let r = String.sub str (idx + 1) (String.length str - idx - 1) in
+    (l, r) in
   let parser str =
-    let* public, allowed, psk = match String.split_on_char ':' str with
-      | [ public; allowed ] -> Ok (public, allowed, None)
-      | [ public; allowed; psk ] -> Ok (public, allowed, Some psk)
-      | _ -> Error (msgf "Invalid peer %S (expected PUBKEY:CIDR,...[:PSK])" str) in
+    let* public, rem = match String.index_opt str ':' with
+      | Some idx -> Ok (cut str idx)
+      | None -> error_msgf "Invalid peer %S (expected PUBKEY:CIDR,...[:PSK])" str in
+    let allowed, psk = match Option.map (cut rem) (String.rindex_opt rem ':') with
+      | Some (allowed, psk) when Result.is_ok (decode_key psk) -> allowed, Some psk
+      | _ -> rem, None in
     let* public = decode_key public in
     let* allowed = prefixes allowed in
     let* psk = match psk with
@@ -46,7 +52,7 @@ let peer =
   let pp ppf { public; allowed; _ } =
     Fmt.pf ppf "%s:%a"
       (Base64.encode_string (Zostera.octets_of_public public))
-      Fmt.(list ~sep:(any ",") Ipaddr.V4.Prefix.pp) allowed in
+      Fmt.(list ~sep:(any ",") Ipaddr.Prefix.pp) allowed in
   Arg.conv (parser, pp)
 
 let peers =
@@ -77,6 +83,10 @@ let private_key_of = function
 let setup secret peers port mtu =
   let ( let* ) = Result.bind in
   let* secret = private_key_of secret in
+  let is_v6 = function Ipaddr.V6 _ -> true | Ipaddr.V4 _ -> false in
+  let* () = if mtu < 1280 && List.exists (fun peer -> List.exists is_v6 peer.allowed) peers
+    then error_msgf "The MTU of the tunnel must be at least 1280 for IPv6"
+    else Ok () in
   let* identity = Zostera.of_octets secret
     |> Result.map_error (fun err -> msgf "%a" Zostera.pp_error err) in
   let* () =
