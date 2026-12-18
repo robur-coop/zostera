@@ -6,4 +6,8 @@ bin: [
 ]
 |text}
 
-let () = print_string install
+let () = match Sys.argv with
+  | [| _; "wgd" |] -> print_string {text|bin: [
+  "wgd.hvt"
+]|text}
+  | _ -> print_string install

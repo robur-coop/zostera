@@ -44,7 +44,13 @@ wg.install: wgd.hvt wg.hvt
 	@echo " GEN wg.install"
 	@ocaml install.ml > $@
 
+wgd.install: wgd.hvt
+	@echo "GEN wgd.install"
+	@ocaml install.ml wgd > $@
+
 all: wg.install | vendors
+
+wgd: wgd.install | vendors
 
 .PHONY: clean
 clean:
