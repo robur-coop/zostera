@@ -2,6 +2,7 @@ _mfetch:
 	@echo " INFER"
 	unic infer -r . -x _build -x vendors -x bin -x test \
 		--prefer digestif.c --prefer mnet.ethernet \
+	        --ignore Pk \
 		-o _mfetch
 
 vendors: _mfetch

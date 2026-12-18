@@ -1,4 +1,3 @@
-bin
 bstr
 charrua
 charrua-client
@@ -8,6 +7,7 @@ kdf
 mirage-crypto
 mirage-crypto-ec
 mirage-crypto-rng
+mirage-crypto-rng-mkernel
 mkernel
 mnet
 mnet-cli
@@ -16,4 +16,3 @@ slice
 tally-mkernel
 tally-mnet
 utcp
-caravan
