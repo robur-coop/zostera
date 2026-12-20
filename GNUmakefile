@@ -34,6 +34,10 @@ wgd.hvt: wgd.hvt.target
 	@echo " STRIP wgd.hvt"
 	@strip $@
 
+wgd.hvt.debug: wgd.hvt.target
+	@echo " COPY wgd.hvt"
+	@cp $(file < wgd.hvt.target) $@
+
 wg.hvt: wg.hvt.target
 	@echo " COPY wg.hvt"
 	@cp $(file < wg.hvt.target) $@
@@ -45,7 +49,7 @@ wg.install: wgd.hvt wg.hvt
 	@echo " GEN wg.install"
 	@ocaml install.ml > $@
 
-wgd.install: wgd.hvt
+wgd.install: wgd.hvt wgd.hvt.debug
 	@echo "GEN wgd.install"
 	@ocaml install.ml wgd > $@
 
@@ -58,6 +62,7 @@ clean:
 	if [ -d vendors ] ; then rm -fr vendors ; fi
 	rm -f wgd.hvt.target
 	rm -f wgd.hvt
+	rm -f wgd.hvt.debug
 	rm -f wg.hvt.target
 	rm -f wg.hvt
 	rm -f wg.install
