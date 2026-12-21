@@ -45,7 +45,7 @@ wg.hvt: wg.hvt.target
 	@echo " STRIP wg.hvt"
 	@strip $@
 
-wg.install: wgd.hvt wg.hvt
+wg.install: wgd.hvt wgd.hvt.debug wg.hvt
 	@echo " GEN wg.install"
 	@ocaml install.ml > $@
 
